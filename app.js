@@ -1,6 +1,7 @@
 // ── OS Borracharia PWA — grava direto no Supabase, com fila offline ──
 const STORAGE_KEY = "bor-records";
 const PENDING_KEY = "bor-pending-sync";
+const FAILED_KEY  = "bor-failed";
 const SEQ_KEY     = "bor-order-seq";
 
 const SB_URL = window.SUPABASE_URL || "https://azhpxhrwhegfysoeqmft.supabase.co";
@@ -44,6 +45,8 @@ function getRecords() { try { return JSON.parse(localStorage.getItem(STORAGE_KEY
 function saveRecords(r) { localStorage.setItem(STORAGE_KEY, JSON.stringify(r)); }
 function getPending() { try { return JSON.parse(localStorage.getItem(PENDING_KEY) || "[]"); } catch { return []; } }
 function savePending(q) { localStorage.setItem(PENDING_KEY, JSON.stringify(q)); }
+function getFailed() { try { return JSON.parse(localStorage.getItem(FAILED_KEY) || "[]"); } catch { return []; } }
+function saveFailed(f) { localStorage.setItem(FAILED_KEY, JSON.stringify(f)); }
 
 // ── Número da O.S. ──
 function getSeq() { return Number(localStorage.getItem(SEQ_KEY) || "0"); }
@@ -131,11 +134,26 @@ function updateConn() {
 }
 function updateSync() {
   const n = getPending().length;
-  if (n === 0) { syncEl.textContent = "Sincronização em dia."; syncEl.className = "connection-status online"; }
-  else { syncEl.textContent = `${n} O.S. aguardando envio.`; syncEl.className = "connection-status offline"; }
+  const f = getFailed().length;
+  if (n === 0 && f === 0) {
+    syncEl.textContent = "Sincronização em dia.";
+    syncEl.className = "connection-status online";
+  } else if (n > 0 && f === 0) {
+    syncEl.textContent = `${n} O.S. aguardando envio.`;
+    syncEl.className = "connection-status offline";
+  } else if (n === 0 && f > 0) {
+    syncEl.textContent = `⚠ ${f} O.S. com erro — precisa revisar.`;
+    syncEl.className = "connection-status offline";
+  } else {
+    syncEl.textContent = `${n} aguardando · ⚠ ${f} com erro.`;
+    syncEl.className = "connection-status offline";
+  }
 }
 
 // ── Envio ao Supabase ──
+// Retorna { ok: true } em sucesso.
+// Em falha: { ok:false, fatal:true }  -> erro do servidor (4xx), não adianta repetir, tira da fila.
+//           { ok:false, fatal:false } -> falha de rede/conexão, mantém na fila pra tentar de novo.
 async function syncOne(record) {
   try {
     const r = await fetch(OS_ENDPOINT, {
@@ -143,20 +161,47 @@ async function syncOne(record) {
       headers: SB_WRITE,
       body: JSON.stringify(record.payload)
     });
-    return r.ok || r.status === 201;
-  } catch (e) { return false; }
+    if (r.ok || r.status === 201) return { ok: true };
+    let body = "";
+    try { body = await r.text(); } catch (_) {}
+    return { ok: false, fatal: r.status >= 400 && r.status < 500, error: `HTTP ${r.status}: ${body}` };
+  } catch (e) {
+    return { ok: false, fatal: false, error: String(e) };
+  }
 }
+
+let syncing = false;
 async function processQueue() {
   if (!navigator.onLine) { updateSync(); return; }
-  let q = getPending();
-  while (q.length) {
-    const ok = await syncOne(q[0]);
-    if (!ok) break;
-    q = q.slice(1);
+  if (syncing) return; // evita rodar duas vezes ao mesmo tempo (ex: timer + evento online juntos)
+  syncing = true;
+  try {
+    let q = getPending();
+    const stuck = [];
+    let i = 0;
+    while (i < q.length) {
+      const result = await syncOne(q[i]);
+      if (result.ok) {
+        q.splice(i, 1); // removido com sucesso, não avança índice
+      } else if (result.fatal) {
+        console.error("Registro rejeitado pelo servidor, tirando da fila:", q[i]?.payload?.numero_os, result.error);
+        stuck.push({ ...q[i], error: result.error, falhou_em: localIso() });
+        q.splice(i, 1); // isola o item ruim, não trava os próximos
+      } else {
+        // falha de rede: deixa na fila e passa pro próximo item por agora
+        i++;
+      }
+    }
     savePending(q);
+    if (stuck.length) {
+      saveFailed([...getFailed(), ...stuck]);
+    }
+  } finally {
+    syncing = false;
+    updateSync();
   }
-  updateSync();
 }
+
 function enqueue(record) {
   const q = getPending();
   q.push(record);
@@ -272,3 +317,7 @@ renderRecent();
 loadFrota();
 loadBorracheiros();
 seedSeqFromDB();
+
+// tenta sincronizar periodicamente enquanto o app estiver aberto
+// (cobre o caso de abrir rápido, salvar e fechar antes do evento "online" disparar)
+setInterval(processQueue, 60000);
